@@ -41,7 +41,14 @@ MAX_API = 1024 * 1024
 MAX_PACKAGE = 16 * 1024 * 1024
 MAX_CARD = 2 * 1024 * 1024
 CARD_PATH = re.compile(r"fw/cards/[A-Za-z0-9_.-]{1,180}\.(?:webp|png|jpe?g)", re.IGNORECASE)
-SCHEMA = 3  # 2: entries carry "card", the firmware's picture. 3: two lists, merged
+SCHEMA = 4  # 2: entries carry "card", the firmware's picture. 3: two lists, merged. 4: colour, tags, base, etc.
+COLOUR = re.compile(r"#[0-9A-Fa-f]{6}")
+DAY_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}")
+MAX_TAGS = 6
+TAG_NAMES = {"groove": "groovebox", "dev": "for developers", "other": None}  # the Hub's kinds, as tags
+# what every entry carries since SCHEMA 4, and its value when a list doesn't say
+EXTRAS = {"colour": None, "tags": [], "base": [], "installs7": None, "added": "", "play": None, "editor": None,
+          "hid": {"keyboard": False, "mouse": False}}
 
 
 class CatalogueError(ValueError):
@@ -50,6 +57,36 @@ class CatalogueError(ValueError):
 
 def _text(value, limit=4096):
     return value if isinstance(value, str) and len(value) <= limit else None
+
+
+def _https(value, limit=2048):
+    """A web address on https, or None."""
+    if not isinstance(value, str) or len(value) > limit or any(c.isspace() or ord(c) < 32 for c in value):
+        return None
+    try:
+        p = urllib.parse.urlsplit(value)
+        p.port
+    except ValueError:
+        return None
+    return value if p.scheme == "https" and p.hostname and not p.username and not p.password else None
+
+
+def _tags(words) -> list[str]:
+    """Short lowercase words, each once, at most MAX_TAGS."""
+    out = []
+    for w in words:
+        w = w.strip().lower() if isinstance(w, str) and len(w) <= 32 else ""
+        if w and w not in out:
+            out.append(w)
+    return out[:MAX_TAGS]
+
+
+def with_extras(entry: dict) -> dict:
+    """The entry with every field SCHEMA 4 added, at its default where it has none (an older cache's entry)."""
+    for key, value in EXTRAS.items():
+        if key not in entry:
+            entry[key] = dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
+    return entry
 
 
 def release_url_ok(url, repo, tag=None) -> bool:
@@ -118,6 +155,17 @@ def normalise(document, source: str = "hub") -> list[dict]:
         name_of_file = _text(e.get("file"), 256)
         if source == "mutant" and name_of_file and name_of_file.endswith(".fwsc"):
             asset = re.escape(name_of_file)  # the exact file: a release can hold several packages
+        if source == "mutant":
+            raw_tags = e.get("tags") if isinstance(e.get("tags"), list) else []
+            tags = _tags([e.get("primaryTag")] + raw_tags)
+        else:
+            raw_kind = [kind] if isinstance(kind, str) else kind if isinstance(kind, list) else []
+            tags = _tags([TAG_NAMES.get(k, k) for k in raw_kind if isinstance(k, str)]
+                         + [w for w in ("vintage", "ambient", "generative") if e.get(w) is True])
+        base = e.get("base")
+        hid = e.get("hid") if isinstance(e.get("hid"), dict) else {}
+        installs7 = e.get("installs7")
+        added = _text(e.get("added"), 10)
         out.append({
             "id": ident,
             "name": name,
@@ -147,6 +195,18 @@ def normalise(document, source: str = "hub") -> list[dict]:
             "card": e["card"] if isinstance(e.get("card"), str) and CARD_PATH.fullmatch(e["card"]) else None,
             "installs": installs if isinstance(installs, int) and not isinstance(installs, bool)
             and installs >= 0 else None,
+            # for front ends: the firmware's own colour, short tags, what it builds on, installs this week,
+            # when it was first listed, its browser demo and editor, and whether it takes a USB keyboard or mouse
+            "colour": e["color"].upper() if isinstance(e.get("color"), str) and COLOUR.fullmatch(e["color"]) else None,
+            "tags": tags,
+            "base": [b for b in base if isinstance(b, str) and 0 < len(b) <= 128][:MAX_TAGS]
+            if isinstance(base, list) else [],
+            "installs7": installs7 if isinstance(installs7, int) and not isinstance(installs7, bool)
+            and installs7 >= 0 else None,
+            "added": added if added and DAY_TEXT.fullmatch(added) else "",
+            "play": _https(e.get("play")),
+            "editor": _https(e.get("editor")),
+            "hid": {"keyboard": hid.get("keyboard") is True, "mouse": hid.get("mouse") is True},
             # only these can be downloaded here. The Hub's own "pkg" mirror is never used
             "downloadable": bool(e.get("pkg")) and bool(sha) and size is not None and (
                 release is not None if source == "hub" else maker_download_ok(e.get("pkg"), repo, name_of_file)),
@@ -189,7 +249,8 @@ def merge(mutant: list[dict], hub: list[dict]) -> list[dict]:
         h = match.get(n)
         if h is not None:
             e.update(id=h["id"], card=h["card"], installs=h["installs"], chip=m["chip"] or h["chip"],
-                     kinds=m["kinds"] or h["kinds"])
+                     kinds=m["kinds"] or h["kinds"], colour=h.get("colour"), installs7=h.get("installs7"),
+                     base=list(h.get("base") or []), tags=m.get("tags") or list(h.get("tags") or []))
         elif e["id"] in hub_ids or e["id"] in ids:
             e["id"] = "mc-" + e["id"]
         if rows[m["entry"]] > 1 and m["file"] and "(" not in m["name"]:  # one firmware, several packages: say which
@@ -209,7 +270,14 @@ def merge(mutant: list[dict], hub: list[dict]) -> list[dict]:
 def read_cache(path: Path) -> dict | None:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) and value.get("schema") in (1, 2, SCHEMA) else None
+        if not isinstance(value, dict) or value.get("schema") not in (1, 2, 3, SCHEMA):
+            return None
+        # an older cache's entries get the newer fields at their defaults, so every entry has them
+        for entries in [value.get("entries")] + list((value.get("sources") or {}).values()):
+            for entry in entries if isinstance(entries, list) else []:
+                if isinstance(entry, dict):
+                    with_extras(entry)
+        return value
     except (OSError, ValueError):
         return None
 
@@ -257,7 +325,9 @@ def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[d
     can't be read this time keeps its last good copy.
     """
     cache = read_cache(path)
-    current = bool(cache) and cache.get("schema") == SCHEMA
+    # a SCHEMA 3 cache already holds both lists and when each was tried: those are kept, so neither list is read
+    # twice in a day. Its ETags are dropped, so each list's next read is in full and fills in the newer fields
+    current = bool(cache) and cache.get("schema") in (3, SCHEMA)
     # when each list was last tried. An older cache held the Hub's list alone: its time is the Hub's
     tried = dict((cache or {}).get("tried") or {}) if current else {"hub": (cache or {}).get("triedAt", 0)} if cache else {}
     due = [s for s in SOURCES if s[0] not in tried or now() - tried[s[0]] >= DAY]
@@ -269,7 +339,7 @@ def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[d
     sources = dict(base.get("sources") or {}) if current else {}
     if not current and cache and cache.get("entries"):
         sources["hub"] = cache["entries"]
-    etags = dict(base.get("etags") or {}) if current else {}
+    etags = dict(base.get("etags") or {}) if cache and cache.get("schema") == SCHEMA else {}
     read, failed = [], []
     for key, url, host, label in due:
         tried[key] = now()

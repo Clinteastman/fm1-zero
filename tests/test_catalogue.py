@@ -22,7 +22,9 @@ FEED = {
          "repo": "example-maker/sample-fw", "what": "A test synth.", "version": "1.2.3",
          "pkg": "fw/sample-1.2.3.fwsc", "product": "FM-1_123", "size": len(FWSC), "sha256": SHA,
          "release": RELEASE, "tag": "v1.2.3", "assetPkg": "sample-fw-[0-9.]+\\.fwsc", "chip": "new",
-         "installs": 123},
+         "installs": 123, "installs7": 9, "color": "#ff60be", "base": ["felucca"], "vintage": True,
+         "ambient": False, "generative": True, "added": "2026-10-08", "play": "https://play.example/?fw=sample",
+         "editor": None, "hid": {"keyboard": True, "mouse": False}},
         {"id": "external-only", "kind": ["groove", "dev"], "name": "External Installer",
          "author": "Another Maker", "repo": "another-maker/installer", "what": "Link only."},
         {"id": "evil", "name": "Evil", "repo": "example-maker/sample-fw", "pkg": "x", "size": 10,
@@ -35,7 +37,8 @@ FEED = {
 MUTANT = {
     "updated": "2026-12-05", "hub": "https://mutant.cloud", "count": 3,
     "firmwares": [
-        {"id": "mc-sample", "entry": "mc-sample", "kind": "synth", "tags": ["synth", "poly"], "name": "Sample Synth",
+        {"id": "mc-sample", "entry": "mc-sample", "kind": "synth", "tags": ["synth", "poly"], "primaryTag": "poly",
+         "name": "Sample Synth", "added": "2026-10-09", "editor": "https://edit.example/sample/",
          "author": "example-maker", "repo": "example-maker/sample-fw", "what": "A test synth.", "version": "1.2.3",
          "pkg": ASSET, "file": "sample-fw-1.2.3.fwsc", "product": "FM-1_123", "size": len(FWSC), "sha256": SHA,
          "release": RELEASE, "chip": "any", "date": "2026-11-01"},
@@ -97,6 +100,54 @@ class CatalogueTests(unittest.TestCase):
         self.assertFalse(evil["downloadable"])  # its release isn't on github.com
         self.assertIsNone(evil["release"])
 
+    def test_extra_fields(self):
+        sample, external, evil = self.entries
+        self.assertEqual(sample["colour"], "#FF60BE")
+        self.assertEqual(sample["tags"], ["synth", "vintage", "generative"])
+        self.assertEqual(sample["base"], ["felucca"])
+        self.assertEqual(sample["installs7"], 9)
+        self.assertEqual(sample["added"], "2026-10-08")
+        self.assertEqual((sample["play"], sample["editor"]), ("https://play.example/?fw=sample", None))
+        self.assertEqual(sample["hid"], {"keyboard": True, "mouse": False})
+        self.assertEqual(external["tags"], ["groovebox", "for developers"])
+        self.assertEqual({k: evil[k] for k in catalogue.EXTRAS}, catalogue.EXTRAS)  # nothing said: the defaults
+        self.assertEqual({k: external[k] for k in catalogue.EXTRAS if k != "tags"},
+                         {k: v for k, v in catalogue.EXTRAS.items() if k != "tags"})
+
+    def test_extra_fields_with_bad_values_fall_back(self):
+        feed = json.loads(json.dumps(FEED))
+        feed["firmwares"][0].update(color="#ff60b", installs7="9", base=["felucca", 3, "", None], added="8 Oct",
+                                    play="http://play.example/", editor="javascript:alert(1)",
+                                    hid={"keyboard": "yes", "mouse": 1}, kind=["other", "Synth", "synth", 4],
+                                    vintage="true")
+        sample = catalogue.normalise(feed)[0]
+        self.assertIsNone(sample["colour"])
+        self.assertIsNone(sample["installs7"])
+        self.assertEqual(sample["base"], ["felucca"])
+        self.assertEqual(sample["added"], "")
+        self.assertEqual((sample["play"], sample["editor"]), (None, None))
+        self.assertEqual(sample["hid"], {"keyboard": False, "mouse": False})
+        self.assertEqual(sample["tags"], ["synth", "generative"])
+        for bad in ("#GGGGGG", "FF60BE", "#ff60be0", 0xFF60BE, True):
+            feed["firmwares"][0].update(color=bad)
+            self.assertIsNone(catalogue.normalise(feed)[0]["colour"])
+        for bad in (True, -1, 1.5, None):
+            feed["firmwares"][0].update(installs7=bad)
+            self.assertIsNone(catalogue.normalise(feed)[0]["installs7"])
+        for bad in ("https://", "https://user:pw@evil.example/", "https://a b.example/", "ftp://x.example/", 7):
+            feed["firmwares"][0].update(play=bad)
+            self.assertIsNone(catalogue.normalise(feed)[0]["play"])
+
+    def test_mutant_tags_put_the_primary_tag_first_and_stop_at_six(self):
+        doc = json.loads(json.dumps(MUTANT))
+        doc["firmwares"][1].update(tags=["a", "B", "c", "d", "e", "f", "g", "a", 5], primaryTag="G")
+        mutant = catalogue.normalise(doc, "mutant")
+        self.assertEqual(mutant[0]["tags"], ["poly", "synth"])
+        self.assertEqual(mutant[1]["tags"], ["g", "a", "b", "c", "d", "e"])
+        self.assertEqual(mutant[2]["tags"], [])  # no tags, and the Hub's kinds are not mutant.cloud's
+        self.assertEqual((mutant[0]["added"], mutant[0]["editor"]), ("2026-10-09", "https://edit.example/sample/"))
+        self.assertEqual((mutant[0]["colour"], mutant[0]["base"], mutant[0]["installs7"]), (None, [], None))
+
     def test_wrong_licence_is_refused(self):
         with self.assertRaises(catalogue.CatalogueError):
             catalogue.normalise({"license": {"license": "other"}, "firmwares": []})
@@ -151,9 +202,21 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual((sample["card"], sample["installs"]), ("fw/cards/sample.png", 123))
         self.assertEqual(sample["chip"], "new")  # mutant.cloud says "any": the Hub knows better
         self.assertEqual(sample["kinds"], ["synth", "poly"])
+        self.assertEqual(sample["tags"], ["poly", "synth"])  # mutant.cloud's own tags
+        self.assertEqual((sample["colour"], sample["installs7"], sample["base"]), ("#FF60BE", 9, ["felucca"]))
+        self.assertEqual(sample["editor"], "https://edit.example/sample/")  # mutant.cloud's row keeps its own
         self.assertEqual(sample["asset"], "sample\\-fw\\-1\\.2\\.3\\.fwsc")  # exactly its file
         self.assertTrue(sample["downloadable"])
         self.assertEqual({e["id"] for e in merged}, {"sample-fw", "newer", "smk-thing", "external-only", "evil"})
+
+    def test_merge_uses_the_hubs_tags_when_mutant_has_none(self):
+        doc = json.loads(json.dumps(MUTANT))
+        doc["firmwares"][0].update(tags=[], primaryTag=None)
+        merged = catalogue.merge(catalogue.normalise(doc, "mutant"), self.entries)
+        sample = [e for e in merged if e["id"] == "sample-fw"][0]
+        self.assertEqual(sample["tags"], ["synth", "vintage", "generative"])
+        newer = [e for e in merged if e["id"] == "newer"][0]  # not on the Hub: the defaults
+        self.assertEqual((newer["colour"], newer["installs7"], newer["base"]), (None, None, []))
 
     def test_mutant_list_needs_no_licence_but_the_hub_does(self):
         self.assertEqual(len(catalogue.normalise(MUTANT, "mutant")), 3)
@@ -235,6 +298,29 @@ class CatalogueTests(unittest.TestCase):
             cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
             self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))
             self.assertEqual(cache["schema"], catalogue.SCHEMA)
+
+    def test_schema_3_cache_gets_the_new_fields_and_still_waits_a_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, clock = Path(d) / "c.json", [catalogue.DAY * 3]
+            old = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS} for e in self.entries]
+            mutant = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS}
+                      for e in catalogue.normalise(MUTANT, "mutant")]
+            path.write_text(json.dumps({"schema": 3, "entries": old, "sources": {"hub": old, "mutant": mutant},
+                                        "etags": {"hub": '"e0"', "mutant": '"e0"'}, "triedAt": clock[0] - 3600,
+                                        "tried": {"hub": clock[0] - 3600, "mutant": clock[0] - 2 * catalogue.DAY}}))
+            cache = catalogue.read_cache(path)
+            self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"] + cache["sources"]["hub"]))
+            pages = web()
+            cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
+            self.assertEqual([url for url, _ in pages.asked], [catalogue.MUTANT_URL])  # the Hub waits its day
+            self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))  # read in full
+            self.assertEqual(cache["schema"], catalogue.SCHEMA)
+            self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"]))
+            clock[0] += catalogue.DAY
+            catalogue.refresh(path, pages, lambda: clock[0])
+            self.assertEqual([url for url, _ in pages.asked][1:], [catalogue.MUTANT_URL, catalogue.URL])
+            self.assertTrue(all("If-none-match" not in h for _, h in pages.asked[2:]))  # the Hub's old ETag is gone
+            self.assertEqual(pages.asked[1][1].get("If-none-match"), '"e1"')
 
     def test_upgrade_reads_mutant_now_but_not_the_hub_twice_in_a_day(self):
         with tempfile.TemporaryDirectory() as d:
