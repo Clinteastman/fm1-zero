@@ -20,7 +20,7 @@ class Clock:
 def make_app(d, keys=()):
     s = store.Store(Path(d))
     entries = catalogue.normalise(FEED)
-    s.catalogue_path.write_text(json.dumps({"schema": 1, "entries": entries, "triedAt": time.time()}))
+    s.catalogue_path.write_text(json.dumps({"schema": catalogue.SCHEMA, "entries": entries, "triedAt": time.time()}))
     # a unit already checked, with m-bootloader: installs go straight to the install question
     s.state.update(bootloader=boot.OPEN, bootloader_text="m-bootloader 2.4 (fm1)", flash="856014")
     clock = Clock()
@@ -365,7 +365,7 @@ class UiTests(unittest.TestCase):
         press(app, "x")
         self.assertEqual(app.stack[-1].sel, 1)
         press(app, "o")
-        self.assertEqual(app.filters["sort"], "name")
+        self.assertEqual(app.filters["sort"], "newest")
         self.assertEqual(app.stack[-1].sel, 0)  # a new order starts from the top
         press(app, "g", "c", "z", "c")
         self.assertIsInstance(app.stack[-1], ui.Grid)
@@ -391,7 +391,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(asked, [])
         self.assertIsInstance(app.stack[-1], ui.Browse)
         app.home()
-        app.store.catalogue_path.write_text(json.dumps({"schema": 2, "entries": app.entries, "triedAt": 1}))
+        app.store.catalogue_path.write_text(json.dumps({"schema": catalogue.SCHEMA, "entries": app.entries, "triedAt": 1, "tried": {"hub": 1, "mutant": 1}}))
         ui.discover(app)
         finish(app)
         self.assertEqual(len(asked), 1)

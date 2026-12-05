@@ -575,7 +575,11 @@ class Browse(ListScreen):
 
     def items(self, app) -> list[Item]:
         f = app.filters
-        entries = catalogue.view(app.entries, f["search"], f["kind"], "", f["sort"], app.store.favourites, f["favs"])
+        # an FM-1's firmwares, or an SMK-37's (or the like) when that is what was last plugged in
+        seen = app.store.state.get("identity") or ""
+        device = "keyboard" if seen and not seen.startswith("FM-1") else "fm1"
+        entries = catalogue.view(app.entries, f["search"], f["kind"], "", f["sort"], app.store.favourites, f["favs"],
+                                 device=device)
         have = {(s.meta.get("id"), s.meta.get("sha256")) for s in app.store.packages()}
         out = []
         if self.downloaded:
@@ -739,8 +743,9 @@ def open_entry(app, item: Item) -> None:
     if not e["downloadable"]:
         facts.append(("Link only: it can't be downloaded here. Use its maker's installer.", ACCENT))
     facts.append((e["what"], FG))
-    facts.append(("Licence\t%s\nInstalls\t%s via the Hub%s" % (
-        e["licence"] or "?", e["installs"] if e["installs"] is not None else "?",
+    facts.append(("Licence\t%s%s%s%s" % (
+        e["licence"] or "?", "\nReleased\t" + e["date"] if e.get("date") else "",
+        "\nInstalls\t%d via the Hub" % e["installs"] if e["installs"] is not None else "",
         "\nSource\tgithub.com/" + e["repo"] if e["repo"] else ""), FG))
     facts.append((catalogue.ATTRIBUTION, DIM))
     card = bool(e.get("card"))
@@ -1003,12 +1008,12 @@ def discover(app, _item=None) -> None:
     """Open the list. If it has never been read, or the last try was a day ago, read it first (the
     once-a-day rule in catalogue.refresh is what keeps the Hub from being asked too often)."""
     cache = catalogue.read_cache(app.store.catalogue_path)
-    if cache and time.time() - cache.get("triedAt", 0) < catalogue.DAY:
+    if cache and cache.get("schema") == catalogue.SCHEMA and time.time() - cache.get("triedAt", 0) < catalogue.DAY:
         app.push(Browse(False))
         return
 
     def job(work: Work) -> str:
-        work.say("Reading The Firmware Hub's list")
+        work.say("Reading the firmware lists")
         new, message = catalogue.refresh(app.store.catalogue_path)
         app.entries = (new or {}).get("entries", [])
         return message
@@ -1018,7 +1023,7 @@ def discover(app, _item=None) -> None:
 
 def do_refresh(app, _item=None) -> None:
     def job(work: Work) -> str:
-        work.say("Reading The Firmware Hub's list")
+        work.say("Reading the firmware lists")
         cache, message = catalogue.refresh(app.store.catalogue_path)
         app.entries = (cache or {}).get("entries", [])
         return message + "\n" + catalogue.ATTRIBUTION
@@ -1055,7 +1060,7 @@ HOME_TILES = {
     "FM-1 device": ("device", "My FM-1", "Check what is plugged in"),
     "Create backup": ("backup", "Back up", "Copy the FM-1's flash to this Zero"),
     "Backups": ("backups", "Backups", "Your saved copies"),
-    "Refresh catalogue": ("refresh", "Refresh", "Read the Hub's list again"),
+    "Refresh catalogue": ("refresh", "Refresh", "Read the firmware lists again"),
     "Storage": ("storage", "Storage", "Space, and where files are kept"),
     "Last operation": ("history", "History", "What was done last"),
     "Quit": ("quit", "Quit", "Leave the app"),

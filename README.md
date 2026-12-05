@@ -1,6 +1,6 @@
 # fm1-zero
 
-An M-VAVE FM-1 firmware manager for the **M5Stack CardputerZero**. Browse The Firmware Hub's list, download a
+An M-VAVE FM-1 firmware manager for the **M5Stack CardputerZero**. Browse the firmware lists of [mutant.cloud](https://mutant.cloud) and The Firmware Hub, download a
 firmware from its maker, back the FM-1 up, and install or restore over one USB cable, from the CardputerZero's own
 screen and keyboard. No computer needed.
 
@@ -26,7 +26,8 @@ MIDI-mode recovery menu) and an install that stops part way. Follow
 
 | | |
 |---|---|
-| Browse, search, sort and favourite the Hub's firmwares, as a list or a grid of pictures | yes |
+| Browse, search, sort and favourite over 800 FM-1 firmwares (mutant.cloud and The Firmware Hub merged), as a list or a grid of pictures | yes |
+| SMK-37 and MKE-P37 firmwares: shown instead of FM-1 ones once one of those keyboards has been plugged in | listed, installs untested |
 | Download a package from its maker's GitHub release, checked by size and SHA-256 | yes |
 | Use `.fwsc` files you copy on by hand | yes |
 | Show each firmware's own picture (`P` on its page), with its maker's name and repository | yes, needs internet the first time |
@@ -93,7 +94,7 @@ Things to know:
 - An SMK-37's calibration sector (`0xC1000`).
 - An FM-1's files onto an SMK-37, or the other way round.
 - Anything onto a chip this tool doesn't recognise (key `980F`, one of three known 1 MiB flash parts).
-- A firmware the Hub marks `chip: old` onto an FM-1 with the newer flash chip.
+- A firmware marked `chip: old` (it only knows the first flash chip) onto an FM-1 with the newer flash chip.
 - A sector that already holds the right bytes. Each written sector is read back.
 
 ## Set it up
@@ -151,7 +152,7 @@ and a backup from a different FM-1 are each refused with nothing written.
 | `S` | search (Discover and Downloaded) |
 | `G` | Discover as a grid of pictures, and back |
 | `L` | favourite the highlighted firmware |
-| `O` | sort. Discover: popular, name, maker, ready (installable first). Downloaded: name, newest. Backups: newest, oldest, firmware |
+| `O` | sort. Discover: popular, newest, name, maker, ready (installable first). Downloaded: name, newest. Backups: newest, oldest, firmware |
 | `K` | show one kind (synth, drums, groove ...) |
 | `V` | favourites only |
 | `U` | this unit only: hides firmwares that don't suit your FM-1's flash chip |
@@ -198,6 +199,8 @@ GPL-3.0-only, as the projects it is built from. See [LICENSE](LICENSE).
   flash loader (Julius Vitkauskas, MIT: `fm1zero/data/mflr-loader.LICENSE`), with lilfm1buddy's screen and reset.
 - The install rules and the catalogue client follow lilfm1buddy and [fm1-flip](https://github.com/chrisdiana/fm1-flip)
   (chrisdiana, GPL-3.0).
-- Firmware list: [The Firmware Hub](https://thefirmwarehub.com), CC BY 4.0. It is read at most once a day, and
-  packages are downloaded from their makers, not from the Hub.
+- Firmware lists: [mutant.cloud](https://mutant.cloud) (konsumer: [source and API](https://github.com/konsumer/mutantcloud)),
+  merged with [The Firmware Hub](https://thefirmwarehub.com) (CC BY 4.0), which adds pictures and install counts to
+  the firmwares both have. Each is read at most once a day. Packages are downloaded from their makers' own GitHub
+  releases, never from a list's mirror, and kept only if their size and SHA-256 match.
 - The screen and keyboard code follows M5Stack's `Python_FrameBuffer_HelloWorld` example.

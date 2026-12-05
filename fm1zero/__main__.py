@@ -6,7 +6,7 @@
     python3 -m fm1zero backup       save its whole flash to backups/
     python3 -m fm1zero install FILE.fwsc
     python3 -m fm1zero restore FILE.bin
-    python3 -m fm1zero refresh      read The Firmware Hub's list (once a day)
+    python3 -m fm1zero refresh      read the firmware lists, mutant.cloud and The Firmware Hub (once a day)
     python3 -m fm1zero get ID       download a firmware from its maker, by its id in the list
 """
 

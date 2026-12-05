@@ -1,4 +1,10 @@
-"""The Firmware Hub's list of FM-1 firmwares, and downloading a package from its maker.
+"""The lists of FM-1 firmwares, and downloading a package from its maker.
+
+Two lists, read together once a day and merged:
+
+- mutant.cloud (https://mutant.cloud/catalog.json, konsumer): the most firmwares, one row per checked package,
+  in the Hub's catalog.json shape. Its author pointed us at it to use. It carries no licence block.
+- The Firmware Hub, which adds the makers' pictures and install counts to the firmwares both lists have.
 
 Adapted from fm1-flip's tools/sync_catalogue.py (GPL-3.0). The Hub's terms
 (https://thefirmwarehub.com/kb/#catalog), which this keeps to:
@@ -24,16 +30,18 @@ from pathlib import Path
 from . import __version__
 
 URL = "https://thefirmwarehub.com/catalog.json"
-ATTRIBUTION = "Firmware list: The Firmware Hub - https://thefirmwarehub.com (CC BY 4.0)"
+MUTANT_URL = "https://mutant.cloud/catalog.json"
+ATTRIBUTION = ("Firmware lists: mutant.cloud - https://mutant.cloud, and The Firmware Hub - "
+               "https://thefirmwarehub.com (CC BY 4.0)")
 USER_AGENT = "fm1-zero/%s (CardputerZero FM-1 firmware manager; catalogue client)" % __version__
 DAY = 24 * 60 * 60
 MAX_CATALOGUE = 8 * 1024 * 1024
-MAX_ENTRIES = 1000
+MAX_ENTRIES = 3000
 MAX_API = 1024 * 1024
 MAX_PACKAGE = 16 * 1024 * 1024
 MAX_CARD = 2 * 1024 * 1024
 CARD_PATH = re.compile(r"fw/cards/[A-Za-z0-9_.-]{1,180}\.(?:webp|png|jpe?g)", re.IGNORECASE)
-SCHEMA = 2  # 2: entries carry "card", the firmware's picture
+SCHEMA = 3  # 2: entries carry "card", the firmware's picture. 3: two lists, merged
 
 
 class CatalogueError(ValueError):
@@ -57,12 +65,32 @@ def release_url_ok(url, repo, tag=None) -> bool:
     return bool(url_tag) and "/" not in url_tag and (tag is None or url_tag == tag)
 
 
-def normalise(document) -> list[dict]:
-    """The feed, checked, as the entries this tool uses. Raises CatalogueError."""
+def maker_download_ok(url, repo, file) -> bool:
+    """A file on a GitHub release of the maker's own account (mutant.cloud lists the package's own address;
+    some makers release it from a second repository of theirs)."""
+    if not isinstance(url, str) or not repo or not file:
+        return False
+    p = urllib.parse.urlsplit(url)
+    parts = p.path.split("/")
+    return (p.scheme == "https" and p.hostname == "github.com" and p.port is None and not p.username
+            and not p.password and not p.query and not p.fragment and len(parts) == 7 and parts[0] == ""
+            and parts[1].lower() == repo.split("/")[0].lower() and parts[3:5] == ["releases", "download"]
+            and urllib.parse.unquote(parts[6]) == file and file.endswith(".fwsc"))
+
+
+def device_of(product: str) -> str:
+    """What a package is for: "fm1", or "keyboard" (SMK-37, MKE-P37 and the like)."""
+    return "fm1" if (product or "").startswith("FM-1") or not product else "keyboard"
+
+
+def normalise(document, source: str = "hub") -> list[dict]:
+    """A list, checked, as the entries this tool uses. Raises CatalogueError.
+
+    source "hub": The Firmware Hub's list, which must carry its CC BY licence. "mutant": mutant.cloud's."""
     if not isinstance(document, dict):
         raise CatalogueError("The catalogue isn't what was expected.")
     lic = document.get("license")
-    if not isinstance(lic, dict) or lic.get("license") != "CC-BY-4.0":
+    if source == "hub" and (not isinstance(lic, dict) or lic.get("license") != "CC-BY-4.0"):
         raise CatalogueError("The catalogue's licence isn't the one expected.")
     entries = document.get("firmwares")
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
@@ -84,8 +112,12 @@ def normalise(document) -> list[dict]:
         size = size if isinstance(size, int) and not isinstance(size, bool) and 0 < size <= MAX_PACKAGE else None
         tag = _text(e.get("tag"), 256)
         release = e.get("release") if repo and release_url_ok(e.get("release"), repo, tag) else None
-        kind = e.get("kind")
+        kind = e.get("tags") if source == "mutant" and isinstance(e.get("tags"), list) else e.get("kind")
         installs = e.get("installs")
+        asset = _text(e.get("assetPkg"), 256)
+        name_of_file = _text(e.get("file"), 256)
+        if source == "mutant" and name_of_file and name_of_file.endswith(".fwsc"):
+            asset = re.escape(name_of_file)  # the exact file: a release can hold several packages
         out.append({
             "id": ident,
             "name": name,
@@ -98,8 +130,14 @@ def normalise(document) -> list[dict]:
             "repo": repo,
             "release": release,
             "tag": tag,
-            "asset": _text(e.get("assetPkg"), 256),
+            "asset": asset,
             "product": _text(e.get("product"), 128) or "",
+            "device": device_of(_text(e.get("product"), 128) or ""),
+            "date": _text(e.get("date") or e.get("updated"), 32) or "",
+            "entry": _text(e.get("entry"), 128) or ident,
+            "file": name_of_file or "",
+            # mutant.cloud: the package's own address on the maker's GitHub, used as it is
+            "pkg_url": e["pkg"] if source == "mutant" and maker_download_ok(e.get("pkg"), repo, name_of_file) else None,
             "size": size,
             "sha256": sha,
             "chip": e.get("chip") if e.get("chip") in ("old", "new") else None,
@@ -110,15 +148,68 @@ def normalise(document) -> list[dict]:
             "installs": installs if isinstance(installs, int) and not isinstance(installs, bool)
             and installs >= 0 else None,
             # only these can be downloaded here. The Hub's own "pkg" mirror is never used
-            "downloadable": bool(e.get("pkg")) and bool(sha) and size is not None and release is not None,
+            "downloadable": bool(e.get("pkg")) and bool(sha) and size is not None and (
+                release is not None if source == "hub" else maker_download_ok(e.get("pkg"), repo, name_of_file)),
         })
+    return out
+
+
+def merge(mutant: list[dict], hub: list[dict]) -> list[dict]:
+    """mutant.cloud's firmwares, with the Hub's picture and install count where it has the same one, then the
+    Hub's own that mutant.cloud doesn't have. A firmware the Hub knows keeps the Hub's id, so favourites and
+    saved packages still match."""
+    by_sha = {h["sha256"]: h for h in hub if h["sha256"]}
+    by_repo = {}
+    for h in hub:
+        if h["repo"]:
+            by_repo.setdefault((h["repo"].lower(), h["product"]), h)
+    hub_ids = {h["id"] for h in hub}
+    claimed, out, ids = set(), [], set()
+    rows = {}
+    for m in mutant:
+        rows[m["entry"]] = rows.get(m["entry"], 0) + 1
+    # which Hub firmware each mutant.cloud row is: the same file from the same repository first, then the same
+    # file (forks re-release others' files), then the same repository and device (another version)
+    match = {}
+    for rule in ("sha+repo", "sha", "repo"):
+        for n, m in enumerate(mutant):
+            if n in match:
+                continue
+            if rule == "repo":
+                h = by_repo.get(((m["repo"] or "").lower(), m["product"]))
+            else:
+                h = by_sha.get(m["sha256"])
+                if h is not None and rule == "sha+repo" and (h["repo"] or "").lower() != (m["repo"] or "").lower():
+                    h = None
+            if h is not None and h["id"] not in claimed:
+                claimed.add(h["id"])
+                match[n] = h
+    for n, m in enumerate(mutant):
+        e = dict(m)
+        h = match.get(n)
+        if h is not None:
+            e.update(id=h["id"], card=h["card"], installs=h["installs"], chip=m["chip"] or h["chip"],
+                     kinds=m["kinds"] or h["kinds"])
+        elif e["id"] in hub_ids or e["id"] in ids:
+            e["id"] = "mc-" + e["id"]
+        if rows[m["entry"]] > 1 and m["file"] and "(" not in m["name"]:  # one firmware, several packages: say which
+            e["name"] = "%s (%s)" % (m["name"], m["file"][:-5] if m["file"].endswith(".fwsc") else m["file"])
+        if e["id"] in ids:
+            continue
+        ids.add(e["id"])
+        out.append(e)
+    shas = {m["sha256"] for m in mutant if m["sha256"]}
+    for h in hub:
+        if h["id"] not in claimed and h["id"] not in ids and not (h["sha256"] and h["sha256"] in shas):
+            ids.add(h["id"])
+            out.append(h)
     return out
 
 
 def read_cache(path: Path) -> dict | None:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) and value.get("schema") in (1, SCHEMA) else None
+        return value if isinstance(value, dict) and value.get("schema") in (1, 2, SCHEMA) else None
     except (OSError, ValueError):
         return None
 
@@ -134,39 +225,73 @@ def _write_atomic(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[dict | None, str]:
-    """Read the Hub's list if a day has passed since the last try. Returns (cache, what happened).
-
-    There is no way round the once-a-day rule: the last try's time is kept even when it failed.
-    """
-    cache = read_cache(path)
-    last = (cache or {}).get("triedAt", 0)
-    if cache and now() - last < DAY:
-        hours = int((DAY - (now() - last)) / 3600) + 1
-        return cache, "The list was read less than a day ago. Next read in about %d h." % hours
+def _fetch(url: str, host: str, etag, opener):
+    """One list. None if it hasn't changed since etag. Raises on anything wrong."""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if cache and cache.get("etag") and cache.get("schema") == SCHEMA:
-        headers["If-None-Match"] = cache["etag"]
-    base = dict(cache or {"schema": SCHEMA, "entries": [], "fetchedAt": 0})
-    base["triedAt"] = now()
+    if etag:
+        headers["If-None-Match"] = etag
     try:
-        with opener(urllib.request.Request(URL, headers=headers), timeout=30) as response:
+        with opener(urllib.request.Request(url, headers=headers), timeout=30) as response:
             final = urllib.parse.urlsplit(response.geturl())
-            if final.scheme != "https" or final.hostname != "thefirmwarehub.com":
+            if final.scheme != "https" or final.hostname != host:
                 raise CatalogueError("The catalogue came from somewhere unexpected.")
             raw = response.read(MAX_CATALOGUE + 1)
-            etag = response.headers.get("ETag")
-        if len(raw) > MAX_CATALOGUE:
-            raise CatalogueError("The catalogue is too big.")
-        document = json.loads(raw)
-        entries = normalise(document)
-        base.update(schema=SCHEMA, entries=entries, fetchedAt=now(), etag=etag, updated=_text(document.get("updated"), 64) or "",
-                    attribution=ATTRIBUTION)
-        message = "Read %d firmwares from The Firmware Hub." % len(entries)
+            new_etag = response.headers.get("ETag")
     except urllib.error.HTTPError as e:
-        message = "The list hasn't changed." if e.code == 304 else "The Hub answered %d. Kept the old list." % e.code
-    except (OSError, ValueError) as e:
-        message = "Couldn't read the list (%s). Kept the old one." % e
+        if e.code == 304:
+            return None, etag
+        raise CatalogueError("It answered %d." % e.code) from e
+    if len(raw) > MAX_CATALOGUE:
+        raise CatalogueError("The catalogue is too big.")
+    return json.loads(raw), new_etag
+
+
+SOURCES = (("mutant", MUTANT_URL, "mutant.cloud", "mutant.cloud"),
+           ("hub", URL, "thefirmwarehub.com", "The Firmware Hub"))
+
+
+def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[dict | None, str]:
+    """Read both lists if a day has passed since the last try. Returns (cache, what happened).
+
+    There is no way round the once-a-day rule: the last try's time is kept even when it failed. A list that
+    can't be read this time keeps its last good copy.
+    """
+    cache = read_cache(path)
+    current = bool(cache) and cache.get("schema") == SCHEMA
+    # when each list was last tried. An older cache held the Hub's list alone: its time is the Hub's
+    tried = dict((cache or {}).get("tried") or {}) if current else {"hub": (cache or {}).get("triedAt", 0)} if cache else {}
+    due = [s for s in SOURCES if s[0] not in tried or now() - tried[s[0]] >= DAY]
+    if cache and not due:
+        hours = int((DAY - (now() - max(tried.values()))) / 3600) + 1
+        return cache, "The list was read less than a day ago. Next read in about %d h." % hours
+    base = dict(cache or {"entries": [], "fetchedAt": 0})
+    base["triedAt"] = now()
+    sources = dict(base.get("sources") or {}) if current else {}
+    if not current and cache and cache.get("entries"):
+        sources["hub"] = cache["entries"]
+    etags = dict(base.get("etags") or {}) if current else {}
+    read, failed = [], []
+    for key, url, host, label in due:
+        tried[key] = now()
+        try:
+            document, etags[key] = _fetch(url, host, etags.get(key), opener)
+            if document is not None:
+                sources[key] = normalise(document, key)
+                if key == "hub":
+                    base["updated"] = _text(document.get("updated"), 64) or ""
+            read.append(label)
+        except (OSError, ValueError) as e:
+            failed.append("%s (%s)" % (label, e))
+    if read:
+        base.update(fetchedAt=now(), attribution=ATTRIBUTION)
+    base.update(schema=SCHEMA, sources=sources, etags=etags, tried=tried,
+                entries=merge(sources.get("mutant") or [], sources.get("hub") or []))
+    if not read:
+        message = "Couldn't read the lists: %s. Kept the old one." % "; ".join(failed)
+    else:
+        message = "%d firmwares, from %s." % (len(base["entries"]), " and ".join(read))
+        if failed:
+            message += " Couldn't read %s: kept its last copy." % "; ".join(failed)
     _write_atomic(path, json.dumps(base).encode("utf-8"))
     return base, message
 
@@ -191,7 +316,10 @@ def card(entry: dict, opener=urllib.request.urlopen) -> bytes:
 
 
 def asset_url(entry: dict, opener=urllib.request.urlopen) -> str:
-    """The one .fwsc of the maker's release, from GitHub's API. Never the Hub's mirror."""
+    """The one .fwsc of the maker's release, from GitHub's API. Never the Hub's mirror. A mutant.cloud entry
+    already names its file on the maker's GitHub, so that is used without asking the API."""
+    if entry.get("pkg_url") and maker_download_ok(entry["pkg_url"], entry.get("repo"), entry.get("file")):
+        return entry["pkg_url"]
     repo, release = entry.get("repo"), entry.get("release")
     if not repo or not release_url_ok(release, repo, entry.get("tag")):
         raise CatalogueError("This firmware has no maker release to download from.")
@@ -263,12 +391,13 @@ def download(entry: dict, opener=urllib.request.urlopen, progress=lambda done, t
     return raw
 
 
-SORTS = ("popular", "name", "maker", "ready")
+SORTS = ("popular", "newest", "name", "maker", "ready")
 
 
 def view(entries: list[dict], search: str = "", kind: str = "", chip: str = "", sort: str = "popular",
-         favourites: set | None = None, only_favourites: bool = False, show_beta: bool = True) -> list[dict]:
-    """The entries to show: filtered and sorted. Favourites first."""
+         favourites: set | None = None, only_favourites: bool = False, show_beta: bool = True,
+         device: str = "") -> list[dict]:
+    """The entries to show: filtered and sorted. Favourites first. device "fm1" or "keyboard": only those."""
     favourites = favourites or set()
     words = search.lower().split()
     out = []
@@ -277,6 +406,8 @@ def view(entries: list[dict], search: str = "", kind: str = "", chip: str = "", 
         if any(w not in hay for w in words):
             continue
         if kind and kind not in e["kinds"]:
+            continue
+        if device and e.get("device", "fm1") != device:
             continue
         if chip and e["chip"] not in (None, chip):
             continue
@@ -287,6 +418,9 @@ def view(entries: list[dict], search: str = "", kind: str = "", chip: str = "", 
         out.append(e)
     if sort == "name":
         out.sort(key=lambda e: e["name"].lower())
+    elif sort == "newest":  # the most recent release first
+        out.sort(key=lambda e: (e.get("date") or "", e["name"].lower()), reverse=True)
+        out.sort(key=lambda e: not e.get("date"))
     elif sort == "maker":  # by who made it, then by name
         out.sort(key=lambda e: (e["author"].lower() or "~", e["name"].lower()))
     elif sort == "ready":  # what can be installed here first, then by how popular

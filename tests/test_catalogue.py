@@ -31,6 +31,27 @@ FEED = {
 }
 
 
+# mutant.cloud's shape: one row per package, no licence block, tags, dates and the package's file name
+MUTANT = {
+    "updated": "2026-12-05", "hub": "https://mutant.cloud", "count": 3,
+    "firmwares": [
+        {"id": "mc-sample", "entry": "mc-sample", "kind": "synth", "tags": ["synth", "poly"], "name": "Sample Synth",
+         "author": "example-maker", "repo": "example-maker/sample-fw", "what": "A test synth.", "version": "1.2.3",
+         "pkg": ASSET, "file": "sample-fw-1.2.3.fwsc", "product": "FM-1_123", "size": len(FWSC), "sha256": SHA,
+         "release": RELEASE, "chip": "any", "date": "2026-11-01"},
+        {"id": "newer", "entry": "newer", "kind": "drums", "name": "Newer Drums", "author": "drummer",
+         "repo": "drummer/newer", "what": "Only on mutant.cloud.", "version": "2.0", "file": "newer-2.0.fwsc",
+         "pkg": "https://github.com/drummer/newer/releases/download/v2/newer-2.0.fwsc", "product": "FM-1_900",
+         "size": 1000, "sha256": "b" * 64, "release": "https://github.com/drummer/newer/releases/tag/v2",
+         "chip": "new", "date": "2026-12-01"},
+        {"id": "smk-thing", "entry": "smk-thing", "kind": "synth", "name": "Keyboard Thing", "author": "k",
+         "repo": "k/smk", "file": "smk.fwsc", "pkg": "https://github.com/k/smk/releases/download/v1/smk.fwsc",
+         "product": "SMK-37 Pro_900", "size": 1000, "sha256": "c" * 64,
+         "release": "https://github.com/k/smk/releases/tag/v1", "date": "2026-10-01"},
+    ],
+}
+
+
 class Response(io.BytesIO):
     def __init__(self, data, url, headers=None):
         super().__init__(data)
@@ -59,7 +80,8 @@ def web(asset=FWSC, assets=None):
     listing = {"tag_name": "v1.2.3", "html_url": RELEASE, "assets": assets if assets is not None else [
         {"name": "sample-fw-1.2.3.fwsc", "browser_download_url": ASSET},
         {"name": "notes.txt", "browser_download_url": ASSET.replace(".fwsc", ".txt")}]}
-    return Web({catalogue.URL: json.dumps(FEED).encode(), api: json.dumps(listing).encode(), ASSET: asset})
+    return Web({catalogue.URL: json.dumps(FEED).encode(), catalogue.MUTANT_URL: json.dumps(MUTANT).encode(),
+                api: json.dumps(listing).encode(), ASSET: asset})
 
 
 class CatalogueTests(unittest.TestCase):
@@ -82,16 +104,18 @@ class CatalogueTests(unittest.TestCase):
     def test_refresh_once_a_day(self):
         with tempfile.TemporaryDirectory() as d:
             path, pages, clock = Path(d) / "c.json", web(), [1000.0]
-            cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertEqual(len(cache["entries"]), 3)
-            self.assertIn("fm1-zero", pages.asked[0][1]["User-agent"])
+            cache, message = catalogue.refresh(path, pages, lambda: clock[0])
+            self.assertEqual(len(cache["entries"]), 5)  # 3 from mutant.cloud, 2 more only on the Hub
+            self.assertIn("mutant.cloud and The Firmware Hub", message)
+            self.assertEqual(len(pages.asked), 2)  # both lists, once
+            self.assertTrue(all("fm1-zero" in h["User-agent"] for _, h in pages.asked))
             clock[0] += 3600
             catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertEqual(len(pages.asked), 1)  # not asked again
+            self.assertEqual(len(pages.asked), 2)  # not asked again
             clock[0] += catalogue.DAY
             catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertEqual(len(pages.asked), 2)
-            self.assertEqual(pages.asked[1][1]["If-none-match"], '"e1"')
+            self.assertEqual(len(pages.asked), 4)
+            self.assertTrue(all(h["If-none-match"] == '"e1"' for _, h in pages.asked[2:]))
 
     def test_failed_refresh_keeps_the_list_and_still_waits_a_day(self):
         with tempfile.TemporaryDirectory() as d:
@@ -100,11 +124,61 @@ class CatalogueTests(unittest.TestCase):
             clock[0] += catalogue.DAY + 1
             down = Web({})
             cache, message = catalogue.refresh(path, down, lambda: clock[0])
-            self.assertEqual(len(cache["entries"]), 3)
+            self.assertEqual(len(cache["entries"]), 5)
             self.assertIn("Kept", message)
             clock[0] += 60
             catalogue.refresh(path, down, lambda: clock[0])
-            self.assertEqual(len(down.asked), 1)
+            self.assertEqual(len(down.asked), 2)
+
+    def test_one_list_down_keeps_its_last_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, clock = Path(d) / "c.json", [1000.0]
+            catalogue.refresh(path, web(), lambda: clock[0])
+            clock[0] += catalogue.DAY + 1
+            only_hub = Web({catalogue.URL: json.dumps(FEED).encode()})
+            cache, message = catalogue.refresh(path, only_hub, lambda: clock[0])
+            self.assertEqual(len(cache["entries"]), 5)  # mutant.cloud's last copy is still there
+            self.assertIn("Couldn't read mutant.cloud", message)
+
+    def test_merge_keeps_the_hub_id_picture_and_installs(self):
+        feed = json.loads(json.dumps(FEED))
+        feed["firmwares"][0]["card"] = "fw/cards/sample.png"
+        merged = catalogue.merge(catalogue.normalise(MUTANT, "mutant"), catalogue.normalise(feed))
+        sample = [e for e in merged if e["sha256"] == SHA]
+        self.assertEqual(len(sample), 1)  # in both lists, shown once
+        sample = sample[0]
+        self.assertEqual(sample["id"], "sample-fw")  # the Hub's id: favourites and saved packages still match
+        self.assertEqual((sample["card"], sample["installs"]), ("fw/cards/sample.png", 123))
+        self.assertEqual(sample["chip"], "new")  # mutant.cloud says "any": the Hub knows better
+        self.assertEqual(sample["kinds"], ["synth", "poly"])
+        self.assertEqual(sample["asset"], "sample\\-fw\\-1\\.2\\.3\\.fwsc")  # exactly its file
+        self.assertTrue(sample["downloadable"])
+        self.assertEqual({e["id"] for e in merged}, {"sample-fw", "newer", "smk-thing", "external-only", "evil"})
+
+    def test_mutant_list_needs_no_licence_but_the_hub_does(self):
+        self.assertEqual(len(catalogue.normalise(MUTANT, "mutant")), 3)
+        with self.assertRaises(catalogue.CatalogueError):
+            catalogue.normalise(MUTANT, "hub")
+
+    def test_mutant_download_picks_its_own_file_from_a_release_with_two(self):
+        sample = catalogue.normalise(MUTANT, "mutant")[0]
+        two = [{"name": "sample-fw-1.2.3.fwsc", "browser_download_url": ASSET},
+               {"name": "sample-fw-usb-1.2.3.fwsc", "browser_download_url": ASSET.replace("fw-1", "fw-usb-1")}]
+        self.assertEqual(catalogue.asset_url(sample, web(assets=two)), ASSET)
+
+    def test_newest_sort_and_device_filter(self):
+        entries = catalogue.merge(catalogue.normalise(MUTANT, "mutant"), catalogue.normalise(FEED))
+        newest = [e["id"] for e in catalogue.view(entries, sort="newest", device="fm1")]
+        self.assertEqual(newest[:2], ["newer", "sample-fw"])
+        self.assertNotIn("smk-thing", newest)
+        self.assertEqual([e["id"] for e in catalogue.view(entries, device="keyboard")], ["smk-thing"])
+
+    def test_several_packages_of_one_firmware_say_which(self):
+        doc = json.loads(json.dumps(MUTANT))
+        twin = dict(doc["firmwares"][1], id="newer-usb", file="newer-usb-2.0.fwsc", sha256="d" * 64)
+        doc["firmwares"].append(twin)
+        names = sorted(e["name"] for e in catalogue.merge(catalogue.normalise(doc, "mutant"), []) if e["entry"] == "newer")
+        self.assertEqual(names, ["Newer Drums (newer-2.0)", "Newer Drums (newer-usb-2.0)"])
 
     def test_download_comes_from_the_maker_and_matches(self):
         pages = web()
@@ -159,8 +233,45 @@ class CatalogueTests(unittest.TestCase):
             path.write_text(json.dumps({"schema": 1, "entries": self.entries, "triedAt": 0, "etag": '"old"'}))
             pages = web()
             cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertNotIn("If-none-match", pages.asked[0][1])
+            self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))
             self.assertEqual(cache["schema"], catalogue.SCHEMA)
+
+    def test_upgrade_reads_mutant_now_but_not_the_hub_twice_in_a_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, clock = Path(d) / "c.json", [catalogue.DAY * 3]
+            path.write_text(json.dumps({"schema": 2, "entries": self.entries, "triedAt": clock[0] - 3600}))
+            pages = web()
+            cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
+            self.assertEqual([url for url, _ in pages.asked], [catalogue.MUTANT_URL])  # the Hub waits its day
+            self.assertEqual(len(cache["entries"]), 5)  # the Hub's last copy, merged in
+            clock[0] += catalogue.DAY - 3000
+            catalogue.refresh(path, pages, lambda: clock[0])
+            self.assertEqual([url for url, _ in pages.asked][1:], [catalogue.URL])  # now the Hub's day is up
+
+    def test_mutant_package_address_must_be_the_makers_own_github(self):
+        ok = catalogue.maker_download_ok
+        repo = "drummer/newer"
+        self.assertTrue(ok("https://github.com/drummer/newer/releases/download/v2/newer-2.0.fwsc", repo, "newer-2.0.fwsc"))
+        self.assertTrue(ok("https://github.com/drummer/other/releases/download/v2/newer-2.0.fwsc", repo, "newer-2.0.fwsc"))
+        self.assertFalse(ok("https://github.com/someone/newer/releases/download/v2/newer-2.0.fwsc", repo, "newer-2.0.fwsc"))
+        self.assertFalse(ok("https://drummer.github.io/newer/newer-2.0.fwsc", repo, "newer-2.0.fwsc"))
+        self.assertFalse(ok("https://github.com/drummer/newer/releases/download/v2/x.fwsc", repo, "newer-2.0.fwsc"))
+        self.assertFalse(ok("https://github.com/drummer/newer/raw/main/newer-2.0.fwsc", repo, "newer-2.0.fwsc"))
+        newer = catalogue.normalise(MUTANT, "mutant")[1]
+        self.assertTrue(newer["downloadable"])
+        self.assertEqual(catalogue.asset_url(newer, Web({})), MUTANT["firmwares"][1]["pkg"])  # no API call needed
+        doc = json.loads(json.dumps(MUTANT))
+        doc["firmwares"][1]["pkg"] = "https://evil.example/newer-2.0.fwsc"
+        self.assertFalse(catalogue.normalise(doc, "mutant")[1]["downloadable"])
+
+    def test_a_fork_with_the_same_file_does_not_take_the_hubs_firmware(self):
+        doc = json.loads(json.dumps(MUTANT))
+        fork = dict(doc["firmwares"][0], id="fork", entry="fork", name="Fork", repo="forker/sample-fw",
+                    pkg="https://github.com/forker/sample-fw/releases/download/v1/sample-fw-1.2.3.fwsc")
+        doc["firmwares"].insert(0, fork)
+        merged = {e["id"]: e for e in catalogue.merge(catalogue.normalise(doc, "mutant"), self.entries)}
+        self.assertEqual(merged["sample-fw"]["name"], "Sample Synth")
+        self.assertEqual(merged["fork"]["installs"], None)
 
 
 class StoreTests(unittest.TestCase):
