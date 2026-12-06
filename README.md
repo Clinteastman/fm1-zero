@@ -169,10 +169,14 @@ the arrows on Fn + F, X, Z, C and `;` `.` `/` on the Sym layer.
 That layout comes from the emulator, not from a real unit. If a key does nothing on yours, the mapping in
 `fm1zero/hw.py` is the place to look.
 
-Files live in `~/.local/share/fm1zero/`: `packages/`, `backups/`, `cards/` (pictures, kept once fetched),
-`catalogue.json`, `state.json`.
+Files live in `~/.local/share/fm1zero/`: `packages/`, `backups/`, `cards/` (pictures, kept small once
+fetched), `catalogue.json`, `state.json`.
 
-The pictures are each maker's own work, fetched from the Hub's copy. They are not part of the list's CC BY licence,
+The pictures are each maker's own work. They come from the Hub's copy when it has one. Otherwise they come from
+the picture mutant.cloud names, but only from the maker's own GitHub account or mutant.cloud's own screenshot of
+it. A picture must be under 4 MB and a real PNG, JPEG, WebP or GIF. It is kept only at the size it is shown
+(480 x 360 at most). One that can't be had is asked for again after 10 minutes, then twice as long each time, a day
+at most. They are not part of the list's CC BY licence,
 so the app only shows them with the maker's name and repository under them, and never passes them on. The
 screenshots in `shots/` do include a few, credited the same way: check each maker is happy with that before this
 repository is made public.

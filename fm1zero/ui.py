@@ -487,7 +487,7 @@ class Thumbs:
     def get(self, entry: dict):
         """The picture if it is here already. If not, it is asked for and comes later."""
         ident = entry["id"]
-        if ident not in self.asked and entry.get("card"):
+        if ident not in self.asked and catalogue.has_picture(entry):
             self.asked.add(ident)
             self.todo.put(entry)
             if self.thread is None or not self.thread.is_alive():
@@ -661,8 +661,8 @@ class Grid(Browse):
     hint2 = ""
 
     def items(self, app) -> list[Item]:
-        # the Hub has pictures for about half of its firmwares: those come first, in the list's own order
-        return sorted(super().items(app), key=lambda item: not item.data.get("card"))
+        # firmwares with a picture (the Hub's card or the maker's own) come first, in the list's own order
+        return sorted(super().items(app), key=lambda item: not catalogue.has_picture(item.data))
 
     def draw(self, app, c: Canvas) -> None:
         items = self.items(app)
@@ -748,7 +748,7 @@ def open_entry(app, item: Item) -> None:
         "\nInstalls\t%d via the Hub" % e["installs"] if e["installs"] is not None else "",
         "\nSource\tgithub.com/" + e["repo"] if e["repo"] else ""), FG))
     facts.append((catalogue.ATTRIBUTION, DIM))
-    card = bool(e.get("card"))
+    card = catalogue.has_picture(e)
     app.push(TextScreen(e["name"], facts, lambda app: entry_options(app, e),
                         hint="Enter options%s  Esc back" % ("  P picture" if card else ""),
                         keys={"p": lambda app: app.push(Picture(e))} if card else {}))
@@ -762,7 +762,7 @@ def entry_options(app, e: dict) -> None:
     elif e["downloadable"]:
         items.append(Item("Download and install", _size(e["size"]), lambda app, _i: start_download(app, e, True)))
         items.append(Item("Download only", "", lambda app, _i: start_download(app, e)))
-    if e.get("card"):
+    if catalogue.has_picture(e):
         items.append(Item("Show picture", "", lambda app, _i: app.push(Picture(e))))
     fav = e["id"] in app.store.favourites
     items.append(Item("Unfavourite" if fav else "Favourite", "",
