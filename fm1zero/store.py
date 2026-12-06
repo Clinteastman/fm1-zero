@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -149,10 +150,13 @@ class Store:
 
     # ---- pictures
     def card_path(self, entry: dict) -> Path:
-        """Where the firmware's picture is kept, small (small_picture): one file per firmware and picture."""
+        """Where the firmware's picture is kept, small (small_picture): one file per firmware and picture. The name
+        ends in a digest of the picture's whole address, so a new picture (a new ?v= on mutant.cloud, or another
+        repository or ref with the same file name) is a new file and is fetched."""
         source = entry.get("card") or entry.get("image") or "x"
         name = urllib.parse.urlsplit(source).path.rsplit("/", 1)[-1] or "x"
-        return self.cards_dir / (_safe("%s-%s" % (entry["id"], name))[:160] + ".small.png")
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+        return self.cards_dir / ("%s-%s.small.png" % (_safe("%s-%s" % (entry["id"], name))[:140], digest))
 
     @property
     def misses_path(self) -> Path:

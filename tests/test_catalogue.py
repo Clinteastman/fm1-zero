@@ -492,6 +492,16 @@ class StorePictureTests(unittest.TestCase):
         self.assertEqual(self.s.card_path(self.entry).read_bytes(), got)  # only the small one is kept
         self.assertEqual(self.s.card(self.entry, lambda e: self.fail("fetched twice")), got)
 
+    def test_a_new_picture_address_is_fetched_again(self):
+        mutant = dict(self.entry, image="https://mutant.cloud/shots/fw-1.png?v=aa11")
+        first = self.s.card(mutant, lambda e: _png(10, 10))
+        self.assertEqual(self.s.card(mutant, lambda e: self.fail("fetched twice")), first)
+        for image in ("https://mutant.cloud/shots/fw-1.png?v=bb22",  # mutant.cloud's new version
+                      "https://raw.githubusercontent.com/a/b/v2/logo.png"):  # another ref, the same file name
+            asked = []
+            self.s.card(dict(self.entry, image=image), lambda e: asked.append(1) or _png(20, 20))
+            self.assertEqual(asked, [1])
+
     def test_not_a_picture_or_too_many_pixels(self):
         with self.assertRaises(catalogue.CatalogueError):
             store.small_picture(b"<html>not found</html>")
