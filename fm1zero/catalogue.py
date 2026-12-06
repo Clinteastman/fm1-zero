@@ -368,9 +368,10 @@ def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[d
     can't be read this time keeps its last good copy.
     """
     cache = read_cache(path)
-    # a SCHEMA 3 cache already holds both lists and when each was tried: those are kept, so neither list is read
-    # twice in a day. Its ETags are dropped, so each list's next read is in full and fills in the newer fields
-    current = bool(cache) and cache.get("schema") in (3, SCHEMA)
+    # a cache from SCHEMA 3 on already holds both lists and when each was tried: those are kept, so neither list is
+    # read twice in a day. An older schema's ETags are dropped, so each list's next read is in full and fills in the
+    # newer fields
+    current = bool(cache) and cache.get("schema") in (3, 4, SCHEMA)
     # when each list was last tried. An older cache held the Hub's list alone: its time is the Hub's
     tried = dict((cache or {}).get("tried") or {}) if current else {"hub": (cache or {}).get("triedAt", 0)} if cache else {}
     due = [s for s in SOURCES if s[0] not in tried or now() - tried[s[0]] >= DAY]

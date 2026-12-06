@@ -299,28 +299,42 @@ class CatalogueTests(unittest.TestCase):
             self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))
             self.assertEqual(cache["schema"], catalogue.SCHEMA)
 
-    def test_schema_3_cache_gets_the_new_fields_and_still_waits_a_day(self):
+    def test_schema_3_and_4_caches_get_the_new_fields_and_still_wait_a_day(self):
+        for schema in (3, 4):
+            with self.subTest(schema=schema):
+                with tempfile.TemporaryDirectory() as d:
+                    path, clock = Path(d) / "c.json", [catalogue.DAY * 3]
+                    old = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS} for e in self.entries]
+                    mutant = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS}
+                              for e in catalogue.normalise(MUTANT, "mutant")]
+                    path.write_text(json.dumps({"schema": schema, "entries": old, "sources": {"hub": old, "mutant": mutant},
+                                                "etags": {"hub": '"e0"', "mutant": '"e0"'}, "triedAt": clock[0] - 3600,
+                                                "tried": {"hub": clock[0] - 3600, "mutant": clock[0] - 2 * catalogue.DAY}}))
+                    cache = catalogue.read_cache(path)
+                    self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"] + cache["sources"]["hub"]))
+                    pages = web()
+                    cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
+                    self.assertEqual([url for url, _ in pages.asked], [catalogue.MUTANT_URL])  # the Hub waits its day
+                    self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))  # read in full
+                    self.assertEqual(cache["schema"], catalogue.SCHEMA)
+                    self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"]))
+                    clock[0] += catalogue.DAY
+                    catalogue.refresh(path, pages, lambda: clock[0])
+                    self.assertEqual([url for url, _ in pages.asked][1:], [catalogue.MUTANT_URL, catalogue.URL])
+                    self.assertTrue(all("If-none-match" not in h for _, h in pages.asked[2:]))  # the Hub's old ETag is gone
+                    self.assertEqual(pages.asked[1][1].get("If-none-match"), '"e1"')
+
+    def test_schema_4_cache_keeps_both_lists_and_their_days(self):
         with tempfile.TemporaryDirectory() as d:
             path, clock = Path(d) / "c.json", [catalogue.DAY * 3]
-            old = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS} for e in self.entries]
-            mutant = [{k: v for k, v in e.items() if k not in catalogue.EXTRAS}
-                      for e in catalogue.normalise(MUTANT, "mutant")]
-            path.write_text(json.dumps({"schema": 3, "entries": old, "sources": {"hub": old, "mutant": mutant},
-                                        "etags": {"hub": '"e0"', "mutant": '"e0"'}, "triedAt": clock[0] - 3600,
-                                        "tried": {"hub": clock[0] - 3600, "mutant": clock[0] - 2 * catalogue.DAY}}))
-            cache = catalogue.read_cache(path)
-            self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"] + cache["sources"]["hub"]))
+            mutant = catalogue.normalise(MUTANT, "mutant")
+            path.write_text(json.dumps({"schema": 4, "entries": mutant + self.entries,
+                                        "sources": {"hub": self.entries, "mutant": mutant}, "triedAt": clock[0] - 60,
+                                        "tried": {"hub": clock[0] - 2 * catalogue.DAY, "mutant": clock[0] - 60}}))
             pages = web()
             cache, _ = catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertEqual([url for url, _ in pages.asked], [catalogue.MUTANT_URL])  # the Hub waits its day
-            self.assertTrue(all("If-none-match" not in h for _, h in pages.asked))  # read in full
-            self.assertEqual(cache["schema"], catalogue.SCHEMA)
-            self.assertTrue(all(set(catalogue.EXTRAS) <= set(e) for e in cache["entries"]))
-            clock[0] += catalogue.DAY
-            catalogue.refresh(path, pages, lambda: clock[0])
-            self.assertEqual([url for url, _ in pages.asked][1:], [catalogue.MUTANT_URL, catalogue.URL])
-            self.assertTrue(all("If-none-match" not in h for _, h in pages.asked[2:]))  # the Hub's old ETag is gone
-            self.assertEqual(pages.asked[1][1].get("If-none-match"), '"e1"')
+            self.assertEqual([url for url, _ in pages.asked], [catalogue.URL])  # mutant.cloud was read a minute ago
+            self.assertEqual(len(cache["sources"]["mutant"]), len(mutant))  # and its list is kept, not taken as the Hub's
 
     def test_upgrade_reads_mutant_now_but_not_the_hub_twice_in_a_day(self):
         with tempfile.TemporaryDirectory() as d:
