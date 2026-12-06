@@ -502,6 +502,18 @@ class StorePictureTests(unittest.TestCase):
             self.s.card(dict(self.entry, image=image), lambda e: asked.append(1) or _png(20, 20))
             self.assertEqual(asked, [1])
 
+    def test_a_card_kept_before_the_upgrade_is_made_small_not_fetched(self):
+        hub = dict(self.entry, card="https://thefirmwarehub.com/cards/fw-1.png", image=None)
+        old = self.s.cards_dir / store._safe("fw-1-fw-1.png")
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_bytes(_png(1200, 900))
+        got = self.s.card(hub, lambda e: self.fail("fetched again"))
+        from PIL import Image
+
+        self.assertEqual(Image.open(io.BytesIO(got)).size, (480, 360))
+        self.assertFalse(old.exists())  # the full-size file is gone
+        self.assertEqual(self.s.card_path(hub).read_bytes(), got)
+
     def test_not_a_picture_or_too_many_pixels(self):
         with self.assertRaises(catalogue.CatalogueError):
             store.small_picture(b"<html>not found</html>")

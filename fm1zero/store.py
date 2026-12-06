@@ -158,6 +158,28 @@ class Store:
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
         return self.cards_dir / ("%s-%s.small.png" % (_safe("%s-%s" % (entry["id"], name))[:140], digest))
 
+    def _from_old_card(self, entry: dict, path: Path) -> bytes | None:
+        """A Hub card kept full size under the old name (before pictures were kept small): made small, kept under the
+        new name and the old file removed, so an upgrade neither fetches it again nor loses it offline."""
+        if not entry.get("card"):
+            return None
+        old = self.cards_dir / _safe("%s-%s" % (entry["id"], entry["card"].rsplit("/", 1)[-1]))
+        try:
+            raw = old.read_bytes()
+        except OSError:
+            return None
+        try:
+            small = small_picture(raw)
+        except CatalogueError:
+            small = None  # not a picture after all: fetched afresh
+        else:
+            _write_atomic(path, small)
+        try:
+            old.unlink()
+        except OSError:
+            pass
+        return small
+
     @property
     def misses_path(self) -> Path:
         return self.cards_dir / "misses.json"
@@ -175,6 +197,9 @@ class Store:
             return path.read_bytes()
         except OSError:
             pass
+        small = self._from_old_card(entry, path)
+        if small is not None:
+            return small
         key = path.name
         misses = self._misses()
         miss = misses.get(key)
