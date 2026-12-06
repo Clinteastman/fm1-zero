@@ -11,22 +11,57 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shutil
+import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import pkg as pkgmod
-from .catalogue import _write_atomic
+from .catalogue import CatalogueError, _write_atomic
 from .rom import FLASH_SIZE
 
 
 def home() -> Path:
     env = os.environ.get("FM1ZERO_HOME")
     return Path(env) if env else Path.home() / ".local" / "share" / "fm1zero"
+
+
+# pictures: kept only at the size the apps show them (the Brick's biggest card picture is 436 x 236, the Zero's
+# smaller), never the maker's full-size file
+PICTURE_SIZE = (480, 360)
+MAX_PIXELS = 40_000_000  # a picture says it is bigger than this: not opened at all
+PICTURE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
+RETRY_FIRST, RETRY_MOST = 10 * 60, 24 * 60 * 60  # a picture that couldn't be had: asked again after 10 min, 20, 40...
+_MISSES = threading.Lock()  # pictures are fetched by several threads at once; one writes the misses file at a time
+
+
+def small_picture(raw: bytes, size=PICTURE_SIZE) -> bytes:
+    """raw checked as a real picture (PNG, JPEG, WebP or GIF, not absurdly big), shrunk to fit size, on black where
+    it was see-through, as PNG. Raises CatalogueError if it isn't a picture."""
+    from PIL import Image
+
+    try:
+        img = Image.open(io.BytesIO(raw))
+        w, h = img.size
+        if img.format not in PICTURE_FORMATS or w < 1 or h < 1 or w * h > MAX_PIXELS:
+            raise ValueError(img.format)
+        if img.format == "JPEG":
+            img.draft("RGB", (size[0] * 2, size[1] * 2))  # decoded at a smaller size straight away
+        img = img.convert("RGBA")
+        img.thumbnail(size, Image.LANCZOS)
+        out = Image.new("RGB", img.size, (0, 0, 0))
+        out.paste(img, mask=img.getchannel("A"))
+        buf = io.BytesIO()
+        out.save(buf, "PNG", optimize=True)
+        return buf.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        raise CatalogueError("That isn't a picture this can show.") from e
 
 
 def _safe(name: str) -> str:
@@ -114,17 +149,49 @@ class Store:
 
     # ---- pictures
     def card_path(self, entry: dict) -> Path:
-        return self.cards_dir / _safe("%s-%s" % (entry["id"], (entry.get("card") or "x").rsplit("/", 1)[-1]))
+        """Where the firmware's picture is kept, small (small_picture): one file per firmware and picture."""
+        source = entry.get("card") or entry.get("image") or "x"
+        name = urllib.parse.urlsplit(source).path.rsplit("/", 1)[-1] or "x"
+        return self.cards_dir / (_safe("%s-%s" % (entry["id"], name))[:160] + ".small.png")
 
-    def card(self, entry: dict, fetch) -> bytes:
-        """The firmware's picture: kept once fetched, so it is asked for once."""
+    @property
+    def misses_path(self) -> Path:
+        return self.cards_dir / "misses.json"
+
+    def _misses(self) -> dict:
+        data = _read_json(self.misses_path)
+        return data if isinstance(data, dict) else {}
+
+    def card(self, entry: dict, fetch, now=time.time) -> bytes:
+        """The firmware's picture, small, as PNG: kept once fetched, so it is asked for once. One that couldn't be had
+        is not asked for again until later (10 minutes, then twice as long each time, a day at most), so a missing
+        picture is never fetched over and over. Raises CatalogueError."""
         path = self.card_path(entry)
         try:
             return path.read_bytes()
         except OSError:
-            raw = fetch(entry)
-            _write_atomic(path, raw)
-            return raw
+            pass
+        key = path.name
+        misses = self._misses()
+        miss = misses.get(key)
+        if isinstance(miss, list) and len(miss) == 2 and now() < miss[1]:
+            raise CatalogueError("The picture couldn't be had; it will be asked for again later.")
+        try:
+            small = small_picture(fetch(entry))
+        except CatalogueError:
+            fails = (miss[0] if isinstance(miss, list) and len(miss) == 2 and isinstance(miss[0], int) else 0) + 1
+            with _MISSES:
+                misses = self._misses()  # another thread may have added one meanwhile
+                misses[key] = [fails, now() + min(RETRY_MOST, RETRY_FIRST * 2 ** (fails - 1))]
+                _write_atomic(self.misses_path, json.dumps(misses).encode("utf-8"))
+            raise
+        _write_atomic(path, small)
+        if key in misses:
+            with _MISSES:
+                misses = self._misses()
+                misses.pop(key, None)
+                _write_atomic(self.misses_path, json.dumps(misses).encode("utf-8"))
+        return small
 
     # ---- backups
     def backups(self) -> list[Saved]:

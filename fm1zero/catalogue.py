@@ -40,15 +40,20 @@ MAX_ENTRIES = 3000
 MAX_API = 1024 * 1024
 MAX_PACKAGE = 16 * 1024 * 1024
 MAX_CARD = 2 * 1024 * 1024
+MAX_IMAGE = 4 * 1024 * 1024  # a maker's own picture (mutant.cloud's "image"): often a big PNG
+PICTURE_TIMEOUT = 8  # seconds: a picture is never worth a long wait
+IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+SHOT_PATH = re.compile(r"/shots/[A-Za-z0-9_.-]{1,180}\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
 CARD_PATH = re.compile(r"fw/cards/[A-Za-z0-9_.-]{1,180}\.(?:webp|png|jpe?g)", re.IGNORECASE)
-SCHEMA = 4  # 2: entries carry "card", the firmware's picture. 3: two lists, merged. 4: colour, tags, base, etc.
+SCHEMA = 5  # 2: entries carry "card", the firmware's picture. 3: two lists, merged. 4: colour, tags, base, etc.
+# 5: "image", the maker's own picture from mutant.cloud, for firmwares the Hub has no card for
 COLOUR = re.compile(r"#[0-9A-Fa-f]{6}")
 DAY_TEXT = re.compile(r"\d{4}-\d{2}-\d{2}")
 MAX_TAGS = 6
 TAG_NAMES = {"groove": "groovebox", "dev": "for developers", "other": None}  # the Hub's kinds, as tags
 # what every entry carries since SCHEMA 4, and its value when a list doesn't say
 EXTRAS = {"colour": None, "tags": [], "base": [], "installs7": None, "added": "", "play": None, "editor": None,
-          "hid": {"keyboard": False, "mouse": False}}
+          "hid": {"keyboard": False, "mouse": False}, "image": None}
 
 
 class CatalogueError(ValueError):
@@ -113,6 +118,41 @@ def maker_download_ok(url, repo, file) -> bool:
             and not p.password and not p.query and not p.fragment and len(parts) == 7 and parts[0] == ""
             and parts[1].lower() == repo.split("/")[0].lower() and parts[3:5] == ["releases", "download"]
             and urllib.parse.unquote(parts[6]) == file and file.endswith(".fwsc"))
+
+
+def image_url_ok(url, repo) -> bool:
+    """A maker's picture that may be fetched: on https, with no query or login in it, a picture file, and either
+    - from the maker's own GitHub account: raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>, or
+      github.com/<owner>/<repo>/raw/<ref>/<path>, where <owner> is the firmware's repository's owner (the firmware's
+      own repository, or another of the same maker's, as with maker_download_ok), or
+    - mutant.cloud's own screenshot of it (mutant.cloud/shots/<name>, "?v=<hex>" allowed): the host the list
+      itself comes from."""
+    if not isinstance(url, str) or len(url) > 2048 or not repo or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    try:
+        p = urllib.parse.urlsplit(url)
+        port = p.port
+    except ValueError:
+        return False
+    if p.scheme != "https" or port is not None or p.username or p.password or p.fragment:
+        return False
+    if p.hostname == "mutant.cloud":
+        return bool(SHOT_PATH.fullmatch(p.path)) and (not p.query or bool(re.fullmatch(r"v=[0-9a-fA-F]{1,40}", p.query)))
+    parts = p.path.split("/")
+    if p.query or ".." in parts or not p.path.lower().endswith(IMAGE_TYPES):
+        return False
+    owner = repo.split("/")[0].lower()
+    if p.hostname == "raw.githubusercontent.com":
+        return len(parts) >= 5 and parts[0] == "" and parts[1].lower() == owner and all(parts[2:])
+    if p.hostname == "github.com":
+        return (len(parts) >= 6 and parts[0] == "" and parts[1].lower() == owner and parts[3] == "raw"
+                and all(parts[2:]))
+    return False
+
+
+def has_picture(entry: dict) -> bool:
+    """Whether the firmware has a picture to show: the Hub's card, or the maker's own (mutant.cloud's "image")."""
+    return bool(entry.get("card") or entry.get("image"))
 
 
 def device_of(product: str) -> str:
@@ -193,6 +233,9 @@ def normalise(document, source: str = "hub") -> list[dict]:
             # the Hub's copy of the maker's own picture of the firmware. The maker's work, not CC BY: it is only
             # ever shown with the maker's name and repository beside it
             "card": e["card"] if isinstance(e.get("card"), str) and CARD_PATH.fullmatch(e["card"]) else None,
+            # mutant.cloud: the maker's own picture, used when the Hub has no card. Also the maker's work, shown
+            # with their name beside it; only from their own GitHub account or mutant.cloud's screenshot of it
+            "image": e["image"] if source == "mutant" and image_url_ok(e.get("image"), repo) else None,
             "installs": installs if isinstance(installs, int) and not isinstance(installs, bool)
             and installs >= 0 else None,
             # for front ends: the firmware's own colour, short tags, what it builds on, installs this week,
@@ -270,7 +313,7 @@ def merge(mutant: list[dict], hub: list[dict]) -> list[dict]:
 def read_cache(path: Path) -> dict | None:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(value, dict) or value.get("schema") not in (1, 2, 3, SCHEMA):
+        if not isinstance(value, dict) or value.get("schema") not in (1, 2, 3, 4, SCHEMA):
             return None
         # an older cache's entries get the newer fields at their defaults, so every entry has them
         for entries in [value.get("entries")] + list((value.get("sources") or {}).values()):
@@ -366,21 +409,36 @@ def refresh(path: Path, opener=urllib.request.urlopen, now=time.time) -> tuple[d
     return base, message
 
 
-def card(entry: dict, opener=urllib.request.urlopen) -> bytes:
-    """The firmware's picture, from the Hub (which says the pictures come from each maker's repository)."""
-    path = entry.get("card")
-    if not path or not CARD_PATH.fullmatch(path):
+def card(entry: dict, opener=urllib.request.urlopen, timeout: float = PICTURE_TIMEOUT) -> bytes:
+    """The firmware's picture: the Hub's card (the Hub says its pictures come from each maker's repository), or
+    else the maker's own picture that mutant.cloud names (image_url_ok). Raw bytes, not yet checked as a picture:
+    store.card() checks and shrinks them."""
+    path, image = entry.get("card"), entry.get("image")
+    if path and CARD_PATH.fullmatch(path):
+        url, most = "https://thefirmwarehub.com/" + path, MAX_CARD
+
+        def came_ok(final: str) -> bool:
+            f = urllib.parse.urlsplit(final)
+            return f.scheme == "https" and f.hostname == "thefirmwarehub.com"
+    elif image and image_url_ok(image, entry.get("repo")):
+        url, most = image, MAX_IMAGE
+
+        def came_ok(final: str) -> bool:  # GitHub sends github.com/<owner>/<repo>/raw/... on to raw.githubusercontent
+            return image_url_ok(final, entry.get("repo"))
+    else:
         raise CatalogueError("This firmware has no picture in the list.")
-    request = urllib.request.Request("https://thefirmwarehub.com/" + path, headers={"User-Agent": USER_AGENT})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with opener(request, timeout=20) as response:
-            final = urllib.parse.urlsplit(response.geturl())
-            if final.scheme != "https" or final.hostname != "thefirmwarehub.com":
+        with opener(request, timeout=timeout) as response:
+            if not came_ok(response.geturl()):
                 raise CatalogueError("The picture came from somewhere unexpected.")
-            raw = response.read(MAX_CARD + 1)
+            length = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+            if length and length.isdigit() and int(length) > most:
+                raise CatalogueError("The picture is too big.")
+            raw = response.read(most + 1)
     except OSError as e:
         raise CatalogueError("Couldn't get the picture (%s)." % e) from e
-    if not raw or len(raw) > MAX_CARD:
+    if not raw or len(raw) > most:
         raise CatalogueError("The picture is missing or too big.")
     return raw
 

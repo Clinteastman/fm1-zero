@@ -388,3 +388,127 @@ class StoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _png(w, h, colour=(200, 40, 40, 255)) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (w, h), colour).save(buf, "PNG")
+    return buf.getvalue()
+
+
+class MakerPictureTests(unittest.TestCase):
+    """mutant.cloud's "image": the maker's own picture, for firmwares the Hub has no card for."""
+
+    REPO = "example-maker/sample-fw"
+    RAW = "https://raw.githubusercontent.com/example-maker/sample-fw/HEAD/assets/logo.png"
+
+    def test_only_the_makers_own_github_or_mutants_screenshot(self):
+        ok = catalogue.image_url_ok
+        self.assertTrue(ok(self.RAW, self.REPO))
+        self.assertTrue(ok("https://raw.githubusercontent.com/Example-Maker/other-repo/main/a.jpg", self.REPO))
+        self.assertTrue(ok("https://github.com/example-maker/sample-fw/raw/main/docs/shot.webp", self.REPO))
+        self.assertTrue(ok("https://mutant.cloud/shots/sample.png?v=b7f13f24", self.REPO))
+        for bad in ("http://raw.githubusercontent.com/example-maker/sample-fw/HEAD/a.png",  # not https
+                    "https://raw.githubusercontent.com/someone-else/sample-fw/HEAD/a.png",  # another account
+                    "https://raw.githubusercontent.com/example-maker/sample-fw/HEAD/a.svg",  # not a picture file
+                    "https://raw.githubusercontent.com/example-maker/sample-fw/HEAD/a.png?raw=1",
+                    "https://raw.githubusercontent.com/example-maker/sample-fw/HEAD/../x/a.png",
+                    "https://user@raw.githubusercontent.com/example-maker/sample-fw/HEAD/a.png",
+                    "https://raw.githubusercontent.com:8443/example-maker/sample-fw/HEAD/a.png",
+                    "https://github.com/example-maker/sample-fw/blob/main/a.png",
+                    "https://example-maker.github.io/sample-fw/a.png", "https://img.youtube.com/vi/x/0.jpg",
+                    "https://mutant.cloud/shots/a.png?v=1&x=2", "https://mutant.cloud/other/a.png", "", None):
+            self.assertFalse(ok(bad, self.REPO), bad)
+        self.assertFalse(ok(self.RAW, None))  # no repository, so no owner to check against
+
+    def test_normalise_keeps_the_image_from_mutant_only(self):
+        doc = json.loads(json.dumps(MUTANT))
+        doc["firmwares"][0]["image"] = self.RAW
+        doc["firmwares"][1]["image"] = "https://evil.example/a.png"
+        got = catalogue.normalise(doc, "mutant")
+        self.assertEqual([e["image"] for e in got[:2]], [self.RAW, None])
+        hub = json.loads(json.dumps(FEED))
+        hub["firmwares"][0]["image"] = self.RAW
+        self.assertIsNone(catalogue.normalise(hub)[0]["image"])  # the Hub's list has no "image"
+        merged = catalogue.merge(got, catalogue.normalise(FEED))
+        self.assertEqual(merged[0]["image"], self.RAW)  # kept when the row is matched to the Hub's firmware
+
+    def test_the_hub_card_first_then_the_makers_picture(self):
+        entry = {"id": "x", "repo": self.REPO, "card": "fw/cards/a.png", "image": self.RAW}
+        pages = Web({"https://thefirmwarehub.com/fw/cards/a.png": b"HUB", self.RAW: b"MAKER"})
+        self.assertEqual(catalogue.card(entry, pages), b"HUB")
+        self.assertEqual(catalogue.card(dict(entry, card=None), pages), b"MAKER")
+        with self.assertRaises(catalogue.CatalogueError):
+            catalogue.card(dict(entry, card=None, image="https://evil.example/a.png"), pages)
+        self.assertEqual(len(pages.asked), 2)  # the bad one was never asked for
+
+    def test_a_makers_picture_is_capped_and_must_stay_on_their_account(self):
+        entry = {"id": "x", "repo": self.REPO, "card": None, "image": self.RAW}
+        with self.assertRaises(catalogue.CatalogueError):
+            catalogue.card(entry, Web({self.RAW: b"x" * (catalogue.MAX_IMAGE + 1)}))
+        big = lambda request, timeout=0: Response(b"x", request.full_url, {"Content-Length": str(10 ** 9)})
+        with self.assertRaises(catalogue.CatalogueError):
+            catalogue.card(entry, big)  # said to be too big: not read at all
+        away = lambda request, timeout=0: Response(b"x", "https://evil.example/a.png")
+        with self.assertRaises(catalogue.CatalogueError):
+            catalogue.card(entry, away)  # sent on somewhere else
+
+
+class StorePictureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.s = store.Store(Path(self.tmp.name))
+        self.entry = {"id": "fw-1", "card": None, "repo": "a/b",
+                      "image": "https://raw.githubusercontent.com/a/b/HEAD/logo.png"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_kept_small_never_full_size(self):
+        from PIL import Image
+
+        got = self.s.card(self.entry, lambda e: _png(3000, 1500))
+        img = Image.open(io.BytesIO(got))
+        self.assertEqual(img.format, "PNG")
+        self.assertLessEqual(img.size[0], store.PICTURE_SIZE[0])
+        self.assertLessEqual(img.size[1], store.PICTURE_SIZE[1])
+        self.assertEqual(img.size, (480, 240))  # the same shape
+        self.assertEqual(self.s.card_path(self.entry).read_bytes(), got)  # only the small one is kept
+        self.assertEqual(self.s.card(self.entry, lambda e: self.fail("fetched twice")), got)
+
+    def test_not_a_picture_or_too_many_pixels(self):
+        with self.assertRaises(catalogue.CatalogueError):
+            store.small_picture(b"<html>not found</html>")
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("1", (10000, 10000)).save(buf, "PNG")  # small file, huge picture
+        with self.assertRaises(catalogue.CatalogueError):
+            store.small_picture(buf.getvalue())
+
+    def test_a_miss_waits_longer_each_time(self):
+        clock = [1000.0]
+        asked = []
+
+        def broken(e):
+            asked.append(1)
+            raise catalogue.CatalogueError("429")
+
+        for _ in range(3):
+            with self.assertRaises(catalogue.CatalogueError):
+                self.s.card(self.entry, broken, now=lambda: clock[0])
+        self.assertEqual(len(asked), 1)  # asked once; then it waits
+        clock[0] += store.RETRY_FIRST + 1
+        with self.assertRaises(catalogue.CatalogueError):
+            self.s.card(self.entry, broken, now=lambda: clock[0])
+        self.assertEqual(len(asked), 2)
+        clock[0] += store.RETRY_FIRST + 1  # the second wait is twice as long: not yet
+        with self.assertRaises(catalogue.CatalogueError):
+            self.s.card(self.entry, broken, now=lambda: clock[0])
+        self.assertEqual(len(asked), 2)
+        clock[0] += store.RETRY_FIRST
+        got = self.s.card(self.entry, lambda e: _png(10, 10), now=lambda: clock[0])
+        self.assertTrue(got.startswith(b"\x89PNG"))
+        self.assertNotIn(self.s.card_path(self.entry).name, self.s._misses())  # a success forgets the misses
